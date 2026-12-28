@@ -56,6 +56,6 @@ echo  Tip    : Run configure_python.bat anytime to change Python path
 echo ================================================================
 echo.
 
-start "" "http://localhost:%PORT%"
+start "" /b cmd /c "timeout /t 2 /nobreak >nul && start http://localhost:%PORT%"
 "%PY_EXE%" "%~dp0app.py"
 pause

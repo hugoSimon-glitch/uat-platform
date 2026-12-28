@@ -1,7 +1,15 @@
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
+
+# Windows Embeddable Python (._pth) runs in isolated path mode and does not add
+# the script directory to sys.path automatically. Ensure project root is on sys.path
+# before importing local `backend` packages.
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
@@ -10,7 +18,6 @@ from fastapi.staticfiles import StaticFiles
 from backend.api import router as api_router
 from backend.db import init_db
 
-BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 
 
@@ -50,4 +57,4 @@ if __name__ == "__main__":
     host = os.environ.get("HOST", "127.0.0.1")
     port = int(os.environ.get("PORT", "3100"))
     print(f"端到端 UAT 管理平台 (Python FastAPI) 已啟動：http://{host}:{port}")
-    uvicorn.run("app:app", host=host, port=port, reload=False)
+    uvicorn.run(app, host=host, port=port, reload=False)
