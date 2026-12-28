@@ -8,7 +8,17 @@
 
 > 環境需求：Python 3.10+（本機已驗證於 Python 3.11.9，且所需套件已安裝完成）。
 
-### 1. 安裝與啟動平台
+### 1. 公司電腦（僅有 Portable Python）快速啟動
+不需安裝系統版 Python 或設定環境變數 `PATH`：
+1. 下載或 clone 本專案資料夾。
+2. 直接**雙擊 `start_uat.bat`**：
+   - 首次啟動（或搬移了 Portable Python 位置）會自動彈出 **Portable Python 路徑選擇視窗**。
+   - 點擊 **Browse...** 選擇你公司電腦上的 Portable `python.exe`（或從自動偵測清單快速選取）。
+   - 點擊 **Test Python** 檢查版本與套件；若有缺少，可直接按 **Install Packages (pip)** 安裝。
+   - 點擊 **Save & Launch**，路徑會儲存至本機 `python_location.json`（已列入 `.gitignore`），隨即自動啟動並開啟瀏覽器 **http://localhost:3100**。
+3. 啟動後可在網頁頂部切換到 **「🐍 Python 路徑設定」** 頁面，隨時查看環境狀態、瀏覽更新 Portable Python 位置、補裝套件或設定本機 `dataDir`；亦可隨時雙擊 **`configure_python.bat`** 在啟動前更換路徑。
+
+### 2. 命令列手動安裝與啟動（一般環境）
 ```powershell
 git clone https://github.com/hugoSimon-glitch/uat-platform.git
 cd uat-platform
@@ -20,7 +30,7 @@ py app.py
 
 啟動後於瀏覽器開啟：**http://localhost:3100**
 
-### 2. 自動化驗證腳本（可選）
+### 3. 自動化驗證腳本（可選）
 ```powershell
 py poc/test_lossless_excel.py   # Excel 無損多列＋合併格最小實驗 (PoC)
 py tests/test_e2e.py            # 完整 API＋靜態資源＋併發衝突＋證據＋無損匯出驗證

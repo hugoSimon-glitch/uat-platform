@@ -231,7 +231,37 @@ def run_e2e() -> None:
     assert ws["J13"].value == "Pending"
     wb.close()
 
-    # 9. One-click sample run & delete cleanup
+    # 9. Portable Python Location API verification (discover, verify, reject non-python, save)
+    py_status = client.get("/api/system/python").json()
+    assert py_status["activeRuntime"]["ready"] is True
+    assert py_status["activeRuntime"]["versionOk"] is True
+
+    disc = client.get("/api/system/python/discover").json()
+    assert len(disc["candidates"]) >= 1
+
+    # Verify current python executable succeeds
+    r_verify_ok = client.post("/api/system/python/verify", json={"pythonPath": sys.executable})
+    assert r_verify_ok.status_code == 200
+    assert r_verify_ok.json()["verification"]["ready"] is True
+
+    # Reject non-existent path & non-python executable for security
+    assert client.post("/api/system/python/verify", json={"pythonPath": "Z:/does_not_exist/python.exe"}).status_code == 400
+    assert client.post("/api/system/python/verify", json={"pythonPath": str(ROOT_DIR / "README.md")}).status_code == 400
+
+    # Save & restore python_location.json cleanly
+    cfg_file = ROOT_DIR / "python_location.json"
+    orig_cfg_text = cfg_file.read_text(encoding="utf-8") if cfg_file.exists() else None
+    try:
+        r_save = client.post("/api/system/python/save", json={"pythonPath": sys.executable, "dataDir": ""})
+        assert r_save.status_code == 200
+        assert Path(r_save.json()["config"]["pythonPath"]).resolve() == Path(sys.executable).resolve()
+    finally:
+        if orig_cfg_text is not None:
+            cfg_file.write_text(orig_cfg_text, encoding="utf-8")
+        elif cfg_file.exists():
+            cfg_file.unlink()
+
+    # 10. One-click sample run & delete cleanup
     r_oneclick = client.post("/api/runs/sample", json={})
     assert r_oneclick.status_code == 201
     sample_run_id = r_oneclick.json()["run"]["id"]
@@ -240,7 +270,7 @@ def run_e2e() -> None:
     assert client.delete(f"/api/runs/{sample_run_id}").status_code == 200
     assert client.get("/api/runs").json()["runs"] == []
 
-    print("✅ ALL PYTHON E2E, STATIC ASSETS, CONCURRENCY, EVIDENCE & LOSSLESS EXPORT TESTS PASSED!")
+    print("✅ ALL PYTHON E2E, PORTABLE PY MAPPING, CONCURRENCY, EVIDENCE & LOSSLESS EXPORT TESTS PASSED!")
 
 
 if __name__ == "__main__":

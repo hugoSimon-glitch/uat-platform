@@ -12,6 +12,14 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
 from .db import get_connection, now_iso
+from .py_env import (
+    browse_python_file_native,
+    discover_portable_pythons,
+    get_runtime_status,
+    inspect_python_executable,
+    install_requirements_into_python,
+    save_python_config,
+)
 from .excel_engine import (
     MAPPING_FIELDS,
     VALID_STATUSES,
@@ -78,6 +86,15 @@ class CasePatchRequest(BaseModel):
 class EvidencePatchRequest(BaseModel):
     caption: str | None = None
     stepId: str | None = None
+
+
+class PythonPathRequest(BaseModel):
+    pythonPath: str
+
+
+class PythonSaveRequest(BaseModel):
+    pythonPath: str = ""
+    dataDir: str = ""
 
 
 def _row_dict(row) -> dict[str, Any]:
@@ -765,3 +782,56 @@ def export_run(run_id: str):
         )
     finally:
         conn.close()
+
+
+@router.get("/system/python")
+def system_python_status():
+    return get_runtime_status()
+
+
+@router.get("/system/python/discover")
+def system_python_discover():
+    return {"candidates": discover_portable_pythons()}
+
+
+@router.post("/system/python/browse")
+def system_python_browse():
+    try:
+        selected = browse_python_file_native()
+        return {"selectedPath": selected}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/system/python/verify")
+def system_python_verify(payload: PythonPathRequest):
+    try:
+        info = inspect_python_executable(payload.pythonPath)
+        return {"verification": info}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/system/python/save")
+def system_python_save(payload: PythonSaveRequest):
+    try:
+        verification = None
+        if payload.pythonPath.strip():
+            verification = inspect_python_executable(payload.pythonPath)
+        saved = save_python_config(payload.pythonPath, payload.dataDir)
+        return {
+            "config": saved,
+            "verification": verification,
+            "status": get_runtime_status(),
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/system/python/install-deps")
+def system_python_install_deps(payload: PythonPathRequest):
+    try:
+        result = install_requirements_into_python(payload.pythonPath)
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc

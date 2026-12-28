@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 from datetime import datetime, timezone
@@ -7,11 +8,23 @@ from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = BASE_DIR / "data"
+PYTHON_CONFIG_PATH = BASE_DIR / "python_location.json"
 
 
 def get_data_dir() -> Path:
     env_dir = os.environ.get("UAT_DATA_DIR")
-    data_dir = Path(env_dir).resolve() if env_dir else DEFAULT_DATA_DIR
+    if env_dir:
+        data_dir = Path(env_dir).resolve()
+    else:
+        configured = ""
+        if PYTHON_CONFIG_PATH.exists():
+            try:
+                cfg = json.loads(PYTHON_CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(cfg, dict):
+                    configured = str(cfg.get("dataDir") or "").strip()
+            except Exception:
+                configured = ""
+        data_dir = Path(configured).resolve() if configured else DEFAULT_DATA_DIR
     data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir
 

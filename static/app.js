@@ -56,6 +56,7 @@ async function apiFetch(url, options = {}) {
 }
 
 const state = {
+  activePage: 'workbench', // 'workbench' | 'python'
   meta: null,
   runs: [],
   loadingRuns: true,
@@ -64,6 +65,21 @@ const state = {
   cases: [],
   loadingRunDetail: false,
   selectedCaseId: null,
+
+  // Python Location Select Page state
+  pyStatus: null,
+  pyLoading: false,
+  pyPathInput: '',
+  pyDataDirInput: '',
+  pyVerification: null,
+  pyError: '',
+  pyVerifying: false,
+  pyBrowsing: false,
+  pySaving: false,
+  pyInstalling: false,
+  pyInstallOutput: '',
+  pyCandidates: [],
+  pyDiscovering: false,
 
   testerName: localStorage.getItem('uat_tester_name') || 'QA Tester',
   searchQuery: '',
@@ -182,9 +198,25 @@ async function loadRuns(autoSelectId = null) {
   state.globalError = '';
   render();
   try {
-    const [metaData, runsData] = await Promise.all([apiFetch('/api/meta'), apiFetch('/api/runs')]);
+    const [metaData, runsData, pyStatus] = await Promise.all([
+      apiFetch('/api/meta'),
+      apiFetch('/api/runs'),
+      apiFetch('/api/system/python').catch(() => null),
+    ]);
     state.meta = metaData;
     state.runs = runsData.runs || [];
+    if (pyStatus) {
+      state.pyStatus = pyStatus;
+      if (!state.pyPathInput) {
+        state.pyPathInput = pyStatus.config?.pythonPath || pyStatus.activeRuntime?.path || '';
+      }
+      if (!state.pyDataDirInput) {
+        state.pyDataDirInput = pyStatus.config?.dataDir || '';
+      }
+      if (!state.pyVerification && pyStatus.savedVerification) {
+        state.pyVerification = pyStatus.savedVerification;
+      }
+    }
     if (autoSelectId) {
       state.selectedRunId = autoSelectId;
     } else if (state.runs.length > 0) {
@@ -207,6 +239,154 @@ async function loadRuns(autoSelectId = null) {
 
   if (state.selectedRunId) {
     await loadRunDetail(state.selectedRunId);
+  }
+}
+
+async function openPythonSettingsPage() {
+  state.activePage = 'python';
+  state.pyLoading = true;
+  state.pyError = '';
+  render();
+  try {
+    const [status, disc] = await Promise.all([
+      apiFetch('/api/system/python'),
+      apiFetch('/api/system/python/discover'),
+    ]);
+    state.pyStatus = status;
+    state.pyPathInput = status.config?.pythonPath || status.activeRuntime?.path || '';
+    state.pyDataDirInput = status.config?.dataDir || '';
+    state.pyVerification = status.savedVerification || status.activeRuntime || null;
+    state.pyCandidates = disc.candidates || [];
+    if (status.savedError) state.pyError = `已儲存路徑異常：${status.savedError}`;
+  } catch (err) {
+    state.pyError = err.message || '讀取 Python 環境設定失敗。';
+  } finally {
+    state.pyLoading = false;
+    render();
+  }
+}
+
+async function handleDiscoverPythons() {
+  state.pyDiscovering = true;
+  state.pyError = '';
+  render();
+  try {
+    const res = await apiFetch('/api/system/python/discover');
+    state.pyCandidates = res.candidates || [];
+    addToast(`掃描完成，找到 ${state.pyCandidates.length} 個 Python 執行檔`, 'info');
+  } catch (err) {
+    state.pyError = err.message || '掃描失敗。';
+  } finally {
+    state.pyDiscovering = false;
+    render();
+  }
+}
+
+async function handleBrowsePython() {
+  state.pyBrowsing = true;
+  state.pyError = '';
+  render();
+  try {
+    const res = await apiFetch('/api/system/python/browse', { method: 'POST' });
+    if (res.selectedPath) {
+      state.pyPathInput = res.selectedPath;
+      state.pyBrowsing = false;
+      await handleVerifyPython(res.selectedPath);
+      return;
+    }
+  } catch (err) {
+    state.pyError = err.message || '無法開啟檔案選擇視窗。';
+  } finally {
+    state.pyBrowsing = false;
+    render();
+  }
+}
+
+async function handleVerifyPython(overridePath = null) {
+  const targetPath = (overridePath !== null ? overridePath : state.pyPathInput).trim();
+  if (!targetPath) {
+    state.pyError = '請先輸入或選擇 Portable Python 路徑（python.exe）。';
+    render();
+    return;
+  }
+  state.pyVerifying = true;
+  state.pyError = '';
+  state.pyVerification = null;
+  state.pyInstallOutput = '';
+  render();
+  try {
+    const res = await apiFetch('/api/system/python/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pythonPath: targetPath }),
+    });
+    state.pyVerification = res.verification;
+    state.pyPathInput = res.verification.path;
+    addToast(
+      res.verification.ready
+        ? `驗證通過：Python ${res.verification.version}（所有套件已就緒）`
+        : `偵測到 Python ${res.verification.version}（尚缺套件：${res.verification.missingPackages.join(', ')}）`,
+      res.verification.ready ? 'success' : 'info'
+    );
+  } catch (err) {
+    state.pyError = err.message || '驗證 Python 路徑失敗。';
+  } finally {
+    state.pyVerifying = false;
+    render();
+  }
+}
+
+async function handleSavePythonConfig() {
+  state.pySaving = true;
+  state.pyError = '';
+  render();
+  try {
+    const res = await apiFetch('/api/system/python/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        pythonPath: state.pyPathInput.trim(),
+        dataDir: state.pyDataDirInput.trim(),
+      }),
+    });
+    state.pyStatus = res.status;
+    if (res.verification) state.pyVerification = res.verification;
+    state.pyPathInput = res.config.pythonPath || '';
+    state.pyDataDirInput = res.config.dataDir || '';
+    addToast('已儲存 Portable Python 路徑對應至 python_location.json（下次執行 start_uat.bat 自動套用）', 'success');
+  } catch (err) {
+    state.pyError = err.message || '儲存設定失敗。';
+  } finally {
+    state.pySaving = false;
+    render();
+  }
+}
+
+async function handleInstallPythonDeps() {
+  const targetPath = state.pyPathInput.trim();
+  if (!targetPath) {
+    state.pyError = '請先選擇 Portable Python 路徑。';
+    render();
+    return;
+  }
+  state.pyInstalling = true;
+  state.pyError = '';
+  state.pyInstallOutput = '';
+  render();
+  try {
+    const res = await apiFetch('/api/system/python/install-deps', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pythonPath: targetPath }),
+    });
+    state.pyVerification = res.verification;
+    state.pyInstallOutput = res.output || '';
+    addToast('套件安裝完成！', 'success');
+  } catch (err) {
+    state.pyError = err.message || '套件安裝失敗。';
+  } finally {
+    state.pyInstalling = false;
+    render();
   }
 }
 
@@ -1198,6 +1378,198 @@ function updateSaveBarDom() {
   }
 }
 
+function renderPkgPills(packages = {}) {
+  const list = [
+    ['fastapi', 'FastAPI'],
+    ['uvicorn', 'Uvicorn'],
+    ['openpyxl', 'openpyxl'],
+    ['multipart', 'python-multipart'],
+    ['pip', 'pip'],
+  ];
+  return `
+    <div class="pkg-pills">
+      ${list
+        .map(([k, label]) => {
+          const ok = Boolean(packages[k]);
+          return `<span class="pkg-pill ${ok ? 'pkg-ok' : 'pkg-miss'}">${ok ? '✓' : '✕'} ${label}</span>`;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function renderPythonLocationPage() {
+  const st = state.pyStatus;
+  const active = st?.activeRuntime;
+  const v = state.pyVerification;
+  const mappedPath = st?.config?.pythonPath || '';
+  const launchCmd = state.pyPathInput.trim()
+    ? `"${state.pyPathInput.trim()}" app.py`
+    : `"D:\\PortablePython\\python.exe" app.py`;
+
+  return `
+    <div class="py-page">
+      <div class="py-page-inner">
+        <div class="py-page-header">
+          <div>
+            <h2>🐍 Portable Python 路徑對應設定</h2>
+            <p class="muted-sm" style="margin:0;">
+              專為公司電腦無系統安裝 Python（僅有 Portable Python / WinPython）設計：在此選擇並驗證 <code>python.exe</code>，儲存後雙擊 <code>start_uat.bat</code> 即可自動使用指定路徑啟動。
+            </p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" data-action="go-workbench">← 返回測試工作台</button>
+        </div>
+
+        ${state.pyLoading ? `<div class="py-card">正在載入本機 Python 環境資訊...</div>` : ''}
+        ${state.pyError ? `<div class="alert alert-error"><span class="pre-wrap">⚠ ${esc(state.pyError)}</span></div>` : ''}
+
+        <section class="py-card">
+          <div class="py-card-header">
+            <h3>1. 選擇並對應 Portable Python 位置</h3>
+            ${
+              mappedPath
+                ? `<span class="badge badge-info">已儲存對應路徑</span>`
+                : `<span class="badge badge-muted">尚未自訂（使用系統預設）</span>`
+            }
+          </div>
+
+          <label class="field">
+            <span class="field-label">Portable Python 執行檔路徑（支援直接貼上 python.exe 路徑或所在資料夾）</span>
+            <div class="py-path-row">
+              <input
+                type="text"
+                id="py-path-input"
+                class="mono"
+                value="${esc(state.pyPathInput)}"
+                placeholder="例如：D:\\PortablePython\\python.exe 或 C:\\Tools\\WPy64\\python-3.11\\python.exe"
+              />
+              ${
+                st?.isWindows !== false
+                  ? `<button type="button" class="btn btn-secondary btn-sm" data-action="browse-python" ${state.pyBrowsing ? 'disabled' : ''}>
+                      ${state.pyBrowsing ? '開啟選擇視窗中...' : '📁 瀏覽選擇 python.exe'}
+                    </button>`
+                  : ''
+              }
+            </div>
+          </label>
+
+          <label class="field">
+            <span class="field-label">選填：自訂本機資料目錄 dataDir（將 SQLite 與證據存在本機磁碟，留空則使用專案內 data/）</span>
+            <input
+              type="text"
+              id="py-datadir-input"
+              class="mono"
+              value="${esc(state.pyDataDirInput)}"
+              placeholder="例如：C:\\Users\\YourName\\uat-data（選填，重啟後生效）"
+            />
+          </label>
+
+          <div class="py-actions-row">
+            <button type="button" class="btn btn-secondary" data-action="verify-python" ${state.pyVerifying ? 'disabled' : ''}>
+              ${state.pyVerifying ? '驗證中...' : '🔍 驗證路徑與套件'}
+            </button>
+            <button type="button" class="btn btn-primary" data-action="save-python" ${state.pySaving ? 'disabled' : ''}>
+              ${state.pySaving ? '儲存中...' : '✓ 儲存 Python 路徑對應'}
+            </button>
+            ${
+              v && v.missingPackages?.length > 0 && v.hasPip
+                ? `<button type="button" class="btn btn-export" data-action="install-python-deps" ${state.pyInstalling ? 'disabled' : ''}>
+                    ${state.pyInstalling ? '正在安裝套件（請稍候）...' : `📦 一鍵補裝缺少套件 (${v.missingPackages.length})`}
+                  </button>`
+                : ''
+            }
+          </div>
+
+          ${
+            v
+              ? `<div class="verify-box ${v.ready ? 'verify-box-ok' : 'verify-box-warn'}">
+                  <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;">
+                    <strong>${v.ready ? '✅ 驗證通過，可直接啟動平台' : '⚠ 已找到 Python，但尚有項目待處理'}</strong>
+                    <span class="badge ${v.versionOk ? 'badge-info' : 'badge-muted'}">Python ${esc(v.version)}</span>
+                  </div>
+                  <div class="muted-sm mono">${esc(v.resolvedExecutable || v.path)}</div>
+                  ${renderPkgPills(v.packages)}
+                  ${
+                    (v.warnings || []).length > 0
+                      ? `<div class="alert alert-warning" style="margin-top:4px;"><div>${v.warnings.map((w) => `<div>⚠ ${esc(w)}</div>`).join('')}</div></div>`
+                      : ''
+                  }
+                  ${
+                    v.missingPackages?.length > 0
+                      ? `<div class="muted-sm">手動安裝指令：<code>"${esc(v.path)}" -m pip install -r requirements.txt</code></div>`
+                      : ''
+                  }
+                </div>`
+              : ''
+          }
+
+          ${
+            state.pyInstallOutput
+              ? `<pre class="code-block">${esc(state.pyInstallOutput)}</pre>`
+              : ''
+          }
+        </section>
+
+        <section class="py-card">
+          <div class="py-card-header">
+            <h3>2. 自動偵測本機 Portable Python (${state.pyCandidates.length})</h3>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="discover-python" ${state.pyDiscovering ? 'disabled' : ''}>
+              ${state.pyDiscovering ? '掃描中...' : '🔄 重新掃描本機'}
+            </button>
+          </div>
+          ${
+            state.pyCandidates.length === 0
+              ? `<div class="empty-inline">尚未偵測到其他 Python 路徑，請使用上方「瀏覽選擇 python.exe」手動指定。</div>`
+              : `<div class="candidate-list">
+                  ${state.pyCandidates
+                    .map(
+                      (c) => `
+                        <div class="candidate-item">
+                          <div class="candidate-info">
+                            <span class="candidate-path mono">${esc(c.path)}</span>
+                            <span class="muted-xs">來源：${esc(c.source)}</span>
+                          </div>
+                          <button type="button" class="btn btn-secondary btn-xs" data-action="pick-python-candidate" data-path="${esc(c.path)}">
+                            選用並驗證
+                          </button>
+                        </div>`
+                    )
+                    .join('')}
+                </div>`
+          }
+        </section>
+
+        <section class="py-card">
+          <div class="py-card-header">
+            <h3>3. 目前執行中環境與公司電腦啟動說明</h3>
+          </div>
+          ${
+            active
+              ? `<div class="py-kv-grid">
+                  <span class="py-kv-label">目前執行中 Python</span>
+                  <span class="py-kv-val mono">${esc(active.resolvedExecutable || active.path)} (v${esc(active.version)})</span>
+                  <span class="py-kv-label">設定檔位置</span>
+                  <span class="py-kv-val mono">${esc(st.configFile)}</span>
+                  <span class="py-kv-label">目前資料目錄</span>
+                  <span class="py-kv-val mono">${esc(st.dataDir)}</span>
+                  <span class="py-kv-label">目前環境套件</span>
+                  <span class="py-kv-val">${renderPkgPills(active.packages)}</span>
+                </div>`
+              : ''
+          }
+          <div class="muted-sm" style="margin-top:6px;">
+            <strong>公司電腦免設定啟動方式：</strong>
+            <br />• 直接雙擊專案資料夾內的 <code>start_uat.bat</code>：若尚未設定或換了路徑，會自動彈出 Windows 視窗讓你選擇 Portable <code>python.exe</code> 並啟動平台。
+            <br />• 隨時雙擊 <code>configure_python.bat</code> 可重新開啟圖形選擇視窗更換 Python 位置。
+            <br />• 或直接在終端機以指定 Portable Python 啟動：
+          </div>
+          <pre class="code-block">${esc(launchCmd)}</pre>
+        </section>
+      </div>
+    </div>
+  `;
+}
+
 function render() {
   const activeEl = document.activeElement;
   const focusId = activeEl?.id || null;
@@ -1215,6 +1587,14 @@ function render() {
             <h1 class="brand-title">端到端 UAT 管理平台</h1>
             <span class="brand-sub">Phase 1 (Python FastAPI + openpyxl) · 無損 Excel 匯入匯出 / 測試執行 / 證據管理</span>
           </div>
+          <nav class="topbar-nav" aria-label="主導覽">
+            <button type="button" class="nav-tab ${state.activePage === 'workbench' ? 'active' : ''}" data-action="go-workbench">
+              📋 測試工作台
+            </button>
+            <button type="button" class="nav-tab ${state.activePage === 'python' ? 'active' : ''}" data-action="go-python">
+              🐍 Python 路徑設定
+            </button>
+          </nav>
         </div>
         <div class="topbar-right">
           <label class="tester-chip" title="執行測試與上載證據時將自動帶入此名稱">
@@ -1226,15 +1606,19 @@ function render() {
         </div>
       </header>
       ${state.globalError ? `<div class="global-banner-error">⚠ ${esc(state.globalError)}</div>` : ''}
-      <div class="app-body">
-        <aside class="runs-sidebar">
-          <div class="sidebar-header"><h2>測試批次 (${state.runs.length})</h2></div>
-          ${renderSidebar()}
-        </aside>
-        <main class="main-workspace">
-          ${renderMainWorkspace()}
-        </main>
-      </div>
+      ${
+        state.activePage === 'python'
+          ? renderPythonLocationPage()
+          : `<div class="app-body">
+              <aside class="runs-sidebar">
+                <div class="sidebar-header"><h2>測試批次 (${state.runs.length})</h2></div>
+                ${renderSidebar()}
+              </aside>
+              <main class="main-workspace">
+                ${renderMainWorkspace()}
+              </main>
+            </div>`
+      }
       ${renderImportModal()}
       ${renderLightbox()}
     </div>
@@ -1269,6 +1653,20 @@ function bindDynamicElements() {
     testerInput.addEventListener('input', (e) => {
       state.testerName = e.target.value;
       localStorage.setItem('uat_tester_name', state.testerName);
+    });
+  }
+
+  const pyPathInput = document.getElementById('py-path-input');
+  if (pyPathInput) {
+    pyPathInput.addEventListener('input', (e) => {
+      state.pyPathInput = e.target.value;
+    });
+  }
+
+  const pyDataDirInput = document.getElementById('py-datadir-input');
+  if (pyDataDirInput) {
+    pyDataDirInput.addEventListener('input', (e) => {
+      state.pyDataDirInput = e.target.value;
     });
   }
 
@@ -1475,6 +1873,32 @@ document.addEventListener('click', async (e) => {
   const action = target.dataset.action;
 
   switch (action) {
+    case 'go-workbench':
+      state.activePage = 'workbench';
+      render();
+      break;
+    case 'go-python':
+      await openPythonSettingsPage();
+      break;
+    case 'browse-python':
+      await handleBrowsePython();
+      break;
+    case 'verify-python':
+      await handleVerifyPython();
+      break;
+    case 'save-python':
+      await handleSavePythonConfig();
+      break;
+    case 'install-python-deps':
+      await handleInstallPythonDeps();
+      break;
+    case 'discover-python':
+      await handleDiscoverPythons();
+      break;
+    case 'pick-python-candidate':
+      state.pyPathInput = target.dataset.path || '';
+      await handleVerifyPython(state.pyPathInput);
+      break;
     case 'open-import':
       openImportModal();
       break;
