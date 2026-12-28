@@ -85,6 +85,13 @@ const state = {
   searchQuery: '',
   statusFilter: 'ALL',
   moduleFilter: 'ALL',
+  sectionFilter: 'ALL',
+
+  // Cross-sheet reconciliation cache per caseId
+  refCache: {},
+  refLoadingCaseId: null,
+  refError: '',
+  refActiveSheet: null,
 
   // Execution draft for currently active case
   draft: null,
@@ -129,6 +136,7 @@ function getFilteredCases() {
   return state.cases.filter((c) => {
     if (state.statusFilter !== 'ALL' && c.status !== state.statusFilter) return false;
     if (state.moduleFilter !== 'ALL' && c.module !== state.moduleFilter) return false;
+    if (state.sectionFilter !== 'ALL' && c.section !== state.sectionFilter) return false;
     if (!q) return true;
     const inSteps = (c.steps || []).some(
       (s) =>
@@ -136,12 +144,21 @@ function getFilteredCases() {
         (s.expected_result || '').toLowerCase().includes(q) ||
         (s.actual_result || '').toLowerCase().includes(q)
     );
+    const inExtra = (c.extra_fields || []).some(
+      (f) =>
+        (f.label || '').toLowerCase().includes(q) ||
+        (f.value || '').toLowerCase().includes(q)
+    );
     return (
       (c.case_key || '').toLowerCase().includes(q) ||
       (c.title || '').toLowerCase().includes(q) ||
       (c.module || '').toLowerCase().includes(q) ||
+      (c.section || '').toLowerCase().includes(q) ||
       (c.tester || '').toLowerCase().includes(q) ||
-      inSteps
+      (c.bug_ref || '').toLowerCase().includes(q) ||
+      (c.notes || '').toLowerCase().includes(q) ||
+      inSteps ||
+      inExtra
     );
   });
 }
@@ -166,6 +183,7 @@ function initDraftFromCase(tc) {
     status: tc.status || 'Pending',
     tester: tc.tester || '',
     executed_at: tc.executed_at || '',
+    bug_ref: tc.bug_ref || '',
     notes: tc.notes || '',
     steps: (tc.steps || []).map((s) => ({
       id: s.id,
@@ -185,6 +203,9 @@ function initDraftFromCase(tc) {
   state.evCaption = '';
   state.evEditingId = null;
   state.evConfirmDeleteId = null;
+  state.refError = '';
+  const cached = state.refCache[tc.id];
+  state.refActiveSheet = cached?.sheets?.[0]?.sheetName || null;
 }
 
 function selectCase(caseId) {
@@ -401,6 +422,9 @@ async function loadRunDetail(runId) {
     state.searchQuery = '';
     state.statusFilter = 'ALL';
     state.moduleFilter = 'ALL';
+    state.sectionFilter = 'ALL';
+    state.refCache = {};
+    state.refActiveSheet = null;
     if (!state.selectedCaseId || !state.cases.some((c) => c.id === state.selectedCaseId)) {
       state.selectedCaseId = state.cases[0]?.id || null;
     }
@@ -445,6 +469,7 @@ async function handleSaveCase() {
         status: state.draft.status,
         tester: effectiveTester,
         executed_at: state.draft.executed_at.trim(),
+        bug_ref: state.draft.bug_ref.trim(),
         notes: state.draft.notes,
         actual_result: state.draft.steps.length === 1 ? state.draft.steps[0].actual_result : tc.actual_result,
         steps: state.draft.steps.map((s) => ({
@@ -518,14 +543,14 @@ async function handleUploadEvidenceFile(file) {
   }
 }
 
-async function handleCreateSampleRun() {
+async function handleCreateSampleRun(template = 'kiosk') {
   state.creatingSample = true;
   render();
   try {
     const { run } = await apiFetch('/api/runs/sample', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({}),
+      body: JSON.stringify({ template }),
     });
     addToast(`已建立範例測試批次「${run.name}」`, 'success');
     await loadRuns(run.id);
@@ -533,6 +558,22 @@ async function handleCreateSampleRun() {
     addToast(err.message || '建立範例批次失敗', 'error');
   } finally {
     state.creatingSample = false;
+    render();
+  }
+}
+
+async function handleLoadCrossSheetRefs(caseId) {
+  state.refLoadingCaseId = caseId;
+  state.refError = '';
+  render();
+  try {
+    const res = await apiFetch(`/api/cases/${encodeURIComponent(caseId)}/references`);
+    state.refCache[caseId] = res;
+    state.refActiveSheet = res.sheets?.[0]?.sheetName || null;
+  } catch (err) {
+    state.refError = err.message || '查詢跨分頁對帳資料失敗。';
+  } finally {
+    if (state.refLoadingCaseId === caseId) state.refLoadingCaseId = null;
     render();
   }
 }
@@ -874,6 +915,75 @@ function renderEvidenceSection(tc) {
   `;
 }
 
+function renderCrossSheetSection(tc) {
+  const cached = state.refCache[tc.id];
+  const loading = state.refLoadingCaseId === tc.id;
+
+  let bodyHtml = '';
+  if (loading) {
+    bodyHtml = `<div class="empty-inline">正在掃描同一活頁簿的其他分頁（如 GL / 對帳報表）...</div>`;
+  } else if (state.refError) {
+    bodyHtml = `<div class="alert alert-error"><span>⚠ ${esc(state.refError)}</span></div>`;
+  } else if (!cached) {
+    bodyHtml = `<div class="empty-inline">點擊右上角「查詢跨分頁對帳」即可自動從 GL、LAC / LCR 等其他分頁找出符合此個案（Case ID / 保單號 / Voucher）的對帳列，免切換 15 個分頁。</div>`;
+  } else if (!cached.sheets || cached.sheets.length === 0) {
+    const keyDesc = (cached.lookupKeys || []).map((k) => `${k.label}: ${k.value}`).join('、');
+    bodyHtml = `<div class="empty-inline">在其他分頁中找不到符合（${esc(keyDesc || tc.case_key)}）的對帳列。</div>`;
+  } else {
+    const activeName =
+      cached.sheets.some((s) => s.sheetName === state.refActiveSheet)
+        ? state.refActiveSheet
+        : cached.sheets[0].sheetName;
+    const activeSheet = cached.sheets.find((s) => s.sheetName === activeName) || cached.sheets[0];
+
+    bodyHtml = `
+      <div class="ref-tabs">
+        ${cached.sheets
+          .map(
+            (sh) => `
+              <button type="button" class="ref-tab ${sh.sheetName === activeSheet.sheetName ? 'active' : ''}" data-action="select-ref-sheet" data-sheet="${esc(sh.sheetName)}">
+                ${esc(sh.sheetName)} (${sh.matchCount}${sh.truncated ? '+' : ''} 筆)
+              </button>`
+          )
+          .join('')}
+      </div>
+      <div>
+        ${activeSheet.rows
+          .map(
+            (row) => `
+              <div class="ref-row-card">
+                <div class="ref-row-head">
+                  <span class="badge badge-outline mono">${esc(activeSheet.sheetName)} · 第 ${row.rowIndex} 列</span>
+                  <span class="badge badge-info">命中：${esc(row.matchedBy.join(' · '))}</span>
+                </div>
+                <div class="ref-pairs-grid">
+                  ${row.pairs
+                    .map((p) => `<span class="ref-pair"><strong>${esc(p.label)}:</strong>${esc(p.value)}</span>`)
+                    .join('')}
+                </div>
+              </div>`
+          )
+          .join('')}
+      </div>
+    `;
+  }
+
+  return `
+    <section class="cross-sheet-section">
+      <div class="section-header-row">
+        <div>
+          <h3>🔗 跨分頁對帳關聯（同活頁簿其他工作表）${cached ? ` — 共 ${cached.totalMatches} 筆` : ''}</h3>
+          <p class="muted-sm" style="margin:2px 0 0;">唯讀對照檢視，匯出時其他所有分頁與 PivotTable 皆 100% 位元原封不動保留</p>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm" data-action="load-cross-refs" data-id="${esc(tc.id)}" ${loading ? 'disabled' : ''}>
+          ${loading ? '掃描中...' : cached ? '🔄 重新查詢' : '🔍 查詢跨分頁對帳'}
+        </button>
+      </div>
+      ${bodyHtml}
+    </section>
+  `;
+}
+
 function renderExecutionPanel(tc, filteredCases) {
   const d = state.draft;
   if (!tc || !d) {
@@ -886,6 +996,7 @@ function renderExecutionPanel(tc, filteredCases) {
     tc.source_start_row === tc.source_end_row
       ? `原表第 ${tc.source_start_row} 列`
       : `原表第 ${tc.source_start_row}–${tc.source_end_row} 列`;
+  const extraFields = tc.extra_fields || [];
 
   return `
     <div class="execution-panel">
@@ -893,7 +1004,9 @@ function renderExecutionPanel(tc, filteredCases) {
         <div>
           <div class="case-meta-chips">
             <span class="case-key-pill">${esc(tc.case_key)}</span>
+            ${tc.section ? `<span class="badge badge-section">${esc(tc.section)}</span>` : ''}
             ${tc.module ? `<span class="badge badge-muted">${esc(tc.module)}</span>` : ''}
+            ${d.bug_ref ? `<span class="badge badge-bug">🐞 ${esc(d.bug_ref)}</span>` : ''}
             <span class="badge badge-outline mono">${rowRange}</span>
             <span class="badge badge-outline">${d.steps.length} 步驟</span>
           </div>
@@ -904,6 +1017,28 @@ function renderExecutionPanel(tc, filteredCases) {
           <button type="button" class="btn btn-secondary btn-sm" data-action="next-case" ${hasNext ? '' : 'disabled'}>下一筆 →</button>
         </div>
       </div>
+
+      ${
+        extraFields.length > 0
+          ? `<section class="business-data-card">
+              <div class="section-header-row" style="margin-bottom:8px;">
+                <h3>📑 個案業務測試資料（原表欄位 · 唯讀對照）</h3>
+                <span class="muted-xs">共 ${extraFields.length} 欄未映射資料，匯出時完整保留</span>
+              </div>
+              <div class="business-data-grid">
+                ${extraFields
+                  .map(
+                    (f) => `
+                      <div class="biz-field">
+                        <span class="biz-field-label">[${esc(f.colLetter)}] ${esc(f.label)}</span>
+                        <span class="biz-field-val">${esc(f.value)}</span>
+                      </div>`
+                  )
+                  .join('')}
+              </div>
+            </section>`
+          : ''
+      }
 
       ${
         tc.precondition
@@ -939,10 +1074,14 @@ function renderExecutionPanel(tc, filteredCases) {
           </div>
         </div>
 
-        <div class="form-grid-2">
+        <div class="form-grid-3">
           <label class="field">
-            <span class="field-label">測試人員 (Tester)</span>
+            <span class="field-label">測試人員 (Tested by / Tester)</span>
             <input type="text" id="case-tester-input" value="${esc(d.tester)}" placeholder="${esc(state.testerName ? `預設：${state.testerName}` : '輸入測試者名稱')}" />
+          </label>
+          <label class="field">
+            <span class="field-label">缺陷單號 (BUG JIRA No.)</span>
+            <input type="text" id="case-bugref-input" class="mono" value="${esc(d.bug_ref)}" placeholder="例如：JIRA-4821" />
           </label>
           <label class="field">
             <span class="field-label">執行時間 (Executed At)</span>
@@ -951,8 +1090,8 @@ function renderExecutionPanel(tc, filteredCases) {
         </div>
 
         <label class="field">
-          <span class="field-label">執行備註 / 問題摘要 (Notes)</span>
-          <textarea rows="2" id="case-notes-input" placeholder="記錄環境資訊、重現步驟或缺陷摘要...">${esc(d.notes)}</textarea>
+          <span class="field-label">備註 / 測試紀錄 (Remarks / Notes)</span>
+          <textarea rows="2" id="case-notes-input" placeholder="記錄對帳日期、重現步驟或缺陷摘要...">${esc(d.notes)}</textarea>
         </label>
 
         <div class="save-bar">
@@ -967,8 +1106,8 @@ function renderExecutionPanel(tc, filteredCases) {
 
       <section class="steps-section">
         <div class="section-header-row">
-          <h3>測試步驟與逐列實際結果 (${d.steps.length})</h3>
-          <span class="muted-sm">每列實際結果將於匯出時精準回寫至原始 Excel 對應列號</span>
+          <h3>測試步驟與預期／實際結果 (${d.steps.length})</h3>
+          <span class="muted-sm">若原表有「實際結果」或「步驟狀態」欄，匯出時將精準回寫至對應列號</span>
         </div>
         <div class="steps-table-wrap">
           <table class="steps-table">
@@ -1014,6 +1153,8 @@ function renderExecutionPanel(tc, filteredCases) {
         </div>
       </section>
 
+      ${renderCrossSheetSection(tc)}
+
       ${renderEvidenceSection(tc)}
     </div>
   `;
@@ -1029,8 +1170,11 @@ function renderMainWorkspace() {
           <p>匯入團隊現有的多列步驟 UAT Excel（保留原工作表、Summary 公式、合併儲存格、樣式與自訂欄位），在網頁集中執行測試、貼上截圖證據，並隨時無損匯出回給同事。</p>
           <div class="welcome-actions">
             <button type="button" class="btn btn-primary" data-action="open-import">⬆ 匯入我的 Excel (.xlsx)</button>
-            <button type="button" class="btn btn-secondary" data-action="create-sample" ${state.creatingSample ? 'disabled' : ''}>
-              ${state.creatingSample ? '建立範例中...' : '✨ 一鍵匯入範例測試批次'}
+            <button type="button" class="btn btn-secondary" data-action="create-sample" data-template="kiosk" ${state.creatingSample ? 'disabled' : ''}>
+              ${state.creatingSample ? '建立範例中...' : '✨ 範例：Payment Kiosk 對帳'}
+            </button>
+            <button type="button" class="btn btn-secondary" data-action="create-sample" data-template="multirow" ${state.creatingSample ? 'disabled' : ''}>
+              ✨ 範例：多列合併步驟
             </button>
           </div>
         </div>
@@ -1044,6 +1188,7 @@ function renderMainWorkspace() {
   const pct = stats.total > 0 ? Math.round((executed / stats.total) * 100) : 0;
 
   const modules = [...new Set(state.cases.map((c) => c.module).filter(Boolean))];
+  const sections = [...new Set(state.cases.map((c) => c.section).filter(Boolean))];
   const filtered = getFilteredCases();
   const activeCase = getActiveCase();
   if (activeCase && (!state.draft || state.draft.caseId !== activeCase.id)) {
@@ -1095,7 +1240,7 @@ function renderMainWorkspace() {
     <div class="filter-toolbar">
       <div class="search-box">
         <span>🔍</span>
-        <input type="text" id="case-search-input" value="${esc(state.searchQuery)}" placeholder="搜尋個案編號、標題、步驟或測試人員..." />
+        <input type="text" id="case-search-input" value="${esc(state.searchQuery)}" placeholder="搜尋個案編號、保單號、Voucher、JIRA、步驟或測試人員..." />
       </div>
       <div class="status-filter-pills">
         ${STATUS_FILTERS.map(
@@ -1106,9 +1251,17 @@ function renderMainWorkspace() {
         ).join('')}
       </div>
       ${
+        sections.length > 0
+          ? `<select class="module-filter-select" id="section-filter-select">
+              <option value="ALL" ${state.sectionFilter === 'ALL' ? 'selected' : ''}>全部分區</option>
+              ${sections.map((sec) => `<option value="${esc(sec)}" ${state.sectionFilter === sec ? 'selected' : ''}>${esc(sec)}</option>`).join('')}
+            </select>`
+          : ''
+      }
+      ${
         modules.length > 0
           ? `<select class="module-filter-select" id="module-filter-select">
-              <option value="ALL" ${state.moduleFilter === 'ALL' ? 'selected' : ''}>全部模組</option>
+              <option value="ALL" ${state.moduleFilter === 'ALL' ? 'selected' : ''}>全部系統／模組</option>
               ${modules.map((mod) => `<option value="${esc(mod)}" ${state.moduleFilter === mod ? 'selected' : ''}>${esc(mod)}</option>`).join('')}
             </select>`
           : ''
@@ -1141,8 +1294,10 @@ function renderMainWorkspace() {
                             </div>
                             <div class="case-card-title">${esc(tc.title)}</div>
                             <div class="case-card-meta">
+                              ${tc.section ? `<span>${esc(tc.section)}</span>` : ''}
                               ${tc.module ? `<span>${esc(tc.module)}</span>` : ''}
-                              <span>${(tc.steps || []).length} 步驟</span>
+                              ${tc.bug_ref ? `<span class="badge badge-bug">🐞 ${esc(tc.bug_ref)}</span>` : ''}
+                              ${(tc.steps || []).length > 1 ? `<span>${tc.steps.length} 步驟</span>` : ''}
                               ${(tc.evidences || []).length > 0 ? `<span class="evidence-count-chip">📎 ${tc.evidences.length}</span>` : ''}
                               ${tc.tester ? `<span class="case-card-tester">${esc(tc.tester)}</span>` : ''}
                             </div>
@@ -1191,8 +1346,10 @@ function renderImportModal() {
                     </p>
                   </div>
                   <div class="import-helper-bar">
-                    <span>手邊沒有 UAT Excel？</span>
-                    <a class="link-btn" href="/api/sample-excel" download>⬇ 下載內建範例檔（含多列合併與公式）</a>
+                    <span>下載範例 Excel：</span>
+                    <a class="link-btn" href="/api/sample-excel?template=kiosk" download>⬇ Payment Kiosk 對帳範例</a>
+                    <span>｜</span>
+                    <a class="link-btn" href="/api/sample-excel?template=multirow" download>⬇ 多列合併步驟範例</a>
                   </div>
                 </div>`
               : `<div style="display:flex;flex-direction:column;gap:14px;">
@@ -1324,7 +1481,12 @@ function renderImportModal() {
 
 function renderLightbox() {
   if (!state.lightbox) return '';
-  const { url, dlUrl, ev } = state.lightbox;
+  const { url, dlUrl, ev, zoom = 'fit' } = state.lightbox;
+  const imgStyle =
+    zoom === 'fit'
+      ? 'max-width:85vw;max-height:78vh;object-fit:contain;cursor:zoom-in;'
+      : `width:${zoom}%;max-width:none;max-height:none;cursor:zoom-out;`;
+  const zoomLabel = zoom === 'fit' ? '適應視窗' : `${zoom}%`;
   return `
     <div class="lightbox-backdrop" data-action="close-lightbox">
       <div class="lightbox-content" data-stop-prop="1">
@@ -1333,13 +1495,18 @@ function renderLightbox() {
             <strong>${esc(ev.original_name)}</strong>
             ${ev.caption ? `<span class="muted-sm"> — ${esc(ev.caption)}</span>` : ''}
           </div>
-          <div style="display:flex;gap:8px;align-items:center;">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <button type="button" class="btn btn-xs btn-secondary" data-action="lightbox-zoom" data-zoom="out" title="縮小">－</button>
+            <span class="badge badge-outline mono">${zoomLabel}</span>
+            <button type="button" class="btn btn-xs btn-secondary" data-action="lightbox-zoom" data-zoom="in" title="放大">＋</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-action="lightbox-zoom" data-zoom="100">100% 原圖</button>
+            <button type="button" class="btn btn-xs btn-secondary" data-action="lightbox-zoom" data-zoom="fit">適應視窗</button>
             <a href="${dlUrl}" class="btn btn-xs btn-secondary" download>⬇ 下載</a>
             <button type="button" class="icon-btn" data-action="close-lightbox">✕</button>
           </div>
         </div>
-        <div class="lightbox-img-wrap">
-          <img src="${url}" alt="${esc(ev.original_name)}" />
+        <div class="lightbox-img-wrap" style="${zoom === 'fit' ? 'align-items:center;justify-content:center;' : 'align-items:flex-start;justify-content:flex-start;'}">
+          <img src="${url}" alt="${esc(ev.original_name)}" style="${imgStyle}" data-action="lightbox-zoom" data-zoom="${zoom === 'fit' ? '150' : 'fit'}" />
         </div>
       </div>
     </div>
@@ -1686,11 +1853,30 @@ function bindDynamicElements() {
     });
   }
 
+  const secSelect = document.getElementById('section-filter-select');
+  if (secSelect) {
+    secSelect.addEventListener('change', (e) => {
+      state.sectionFilter = e.target.value;
+      render();
+    });
+  }
+
   const caseTester = document.getElementById('case-tester-input');
   if (caseTester) {
     caseTester.addEventListener('input', (e) => {
       if (state.draft) {
         state.draft.tester = e.target.value;
+        state.draftDirty = true;
+        updateSaveBarDom();
+      }
+    });
+  }
+
+  const caseBugRef = document.getElementById('case-bugref-input');
+  if (caseBugRef) {
+    caseBugRef.addEventListener('input', (e) => {
+      if (state.draft) {
+        state.draft.bug_ref = e.target.value;
         state.draftDirty = true;
         updateSaveBarDom();
       }
@@ -1915,7 +2101,14 @@ document.addEventListener('click', async (e) => {
       await handleCommitImport();
       break;
     case 'create-sample':
-      await handleCreateSampleRun();
+      await handleCreateSampleRun(target.dataset.template || 'kiosk');
+      break;
+    case 'load-cross-refs':
+      await handleLoadCrossSheetRefs(target.dataset.id);
+      break;
+    case 'select-ref-sheet':
+      state.refActiveSheet = target.dataset.sheet;
+      render();
       break;
     case 'select-run':
       if (target.dataset.id !== state.selectedRunId) {
@@ -1949,6 +2142,7 @@ document.addEventListener('click', async (e) => {
       state.searchQuery = '';
       state.statusFilter = 'ALL';
       state.moduleFilter = 'ALL';
+      state.sectionFilter = 'ALL';
       render();
       break;
     case 'select-case':
@@ -1996,9 +2190,25 @@ document.addEventListener('click', async (e) => {
       const ev = tc?.evidences?.find((x) => x.id === target.dataset.id);
       if (ev) {
         const url = `/api/evidences/${encodeURIComponent(ev.id)}/file`;
-        state.lightbox = { url, dlUrl: `${url}?download=1`, ev };
+        state.lightbox = { url, dlUrl: `${url}?download=1`, ev, zoom: 'fit' };
         render();
       }
+      break;
+    }
+    case 'lightbox-zoom': {
+      if (!state.lightbox) break;
+      const mode = target.dataset.zoom;
+      const cur = state.lightbox.zoom === 'fit' ? 100 : Number(state.lightbox.zoom) || 100;
+      if (mode === 'fit') {
+        state.lightbox.zoom = 'fit';
+      } else if (mode === 'in') {
+        state.lightbox.zoom = Math.min(400, cur + 40);
+      } else if (mode === 'out') {
+        state.lightbox.zoom = Math.max(40, cur - 40);
+      } else {
+        state.lightbox.zoom = Number(mode) || 100;
+      }
+      render();
       break;
     }
     case 'close-lightbox':

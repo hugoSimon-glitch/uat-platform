@@ -59,8 +59,8 @@ def run_e2e() -> None:
     )
     assert r_corrupt.status_code == 400
 
-    # 3. Download sample Excel -> inspect -> preview -> commit
-    r_sample = client.get("/api/sample-excel")
+    # 3. Download built-in multirow sample Excel -> inspect -> preview -> commit
+    r_sample = client.get("/api/sample-excel?template=multirow")
     assert r_sample.status_code == 200
     sample_bytes = r_sample.content
     assert len(sample_bytes) > 4000
@@ -261,16 +261,63 @@ def run_e2e() -> None:
         elif cfg_file.exists():
             cfg_file.unlink()
 
-    # 10. One-click sample run & delete cleanup
-    r_oneclick = client.post("/api/runs/sample", json={})
-    assert r_oneclick.status_code == 201
-    sample_run_id = r_oneclick.json()["run"]["id"]
+    # 10. Wide-table Payment Kiosk sample: section banners, extra business fields, BUG JIRA No., cross-sheet lookup & byte-level export
+    r_kiosk = client.post("/api/runs/sample", json={"template": "kiosk"})
+    assert r_kiosk.status_code == 201, r_kiosk.text
+    kiosk_run = r_kiosk.json()["run"]
+    assert kiosk_run["sheet_name"] == "UAT Scope"
+    assert kiosk_run["header_row"] == 2
+    assert kiosk_run["stats"]["total"] == 5, f"Expected 5 kiosk cases (ignoring section banner), got {kiosk_run['stats']['total']}"
 
+    kiosk_detail = client.get(f"/api/runs/{kiosk_run['id']}").json()
+    m01 = next(c for c in kiosk_detail["cases"] if c["case_key"] == "M01")
+    m11 = next(c for c in kiosk_detail["cases"] if c["case_key"] == "M11")
+    assert m01["section"] == "Premium Collection - Manual"
+    assert m11["section"] == "Kiosk - Refund"
+    assert m01["module"] == "CashierApp"
+    extra_map = {f["label"]: f["value"] for f in m01["extra_fields"]}
+    assert extra_map["Proposal / Policy"] == "90100001"
+    assert extra_map["Voucher"] == "V00016540"
+    assert extra_map["Card type"] == "Local VM"
+
+    # Cross-sheet reconciliation lookup for M01 -> must find GL & LAC0060R02 rows!
+    refs = client.get(f"/api/cases/{m01['id']}/references").json()
+    ref_sheets = {s["sheetName"]: s for s in refs["sheets"]}
+    assert "GL" in ref_sheets and ref_sheets["GL"]["matchCount"] >= 3
+    assert "LAC0060R02" in ref_sheets and ref_sheets["LAC0060R02"]["matchCount"] >= 1
+
+    # Update M01 with Fail + BUG JIRA No. + Remarks, then verify byte-level lossless export!
+    r_kpatch = client.patch(
+        f"/api/cases/{m01['id']}",
+        json={
+            "expectedVersion": m01["version"],
+            "status": "Fail",
+            "tester": "Sindy Chik",
+            "bug_ref": "JIRA-4821",
+            "notes": "GL bank charge mismatch",
+        },
+    )
+    assert r_kpatch.status_code == 200
+
+    k_exp_bytes = client.get(f"/api/runs/{kiosk_run['id']}/export").content
+    k_wb = openpyxl.load_workbook(io.BytesIO(k_exp_bytes), data_only=False)
+    assert k_wb.sheetnames == ["UAT Scope", "Collection -->", "GL", "LAC0060R02"]
+    k_ws = k_wb["UAT Scope"]
+    assert k_ws["M3"].value == "Sindy Chik"
+    assert k_ws["N3"].value == "Fail"
+    assert k_ws["O3"].value == "JIRA-4821"
+    assert k_ws["P3"].value == "GL bank charge mismatch"
+    # Original untouched business data & cross-sheet VLOOKUP preserved
+    assert k_ws["A3"].value == "90100001"
+    assert k_wb["LAC0060R02"]["H2"].value == "=VLOOKUP(E2,'UAT Scope'!$A:$P,14,FALSE)"
+    k_wb.close()
+
+    # 11. Delete cleanup
     assert client.delete(f"/api/runs/{run['id']}").status_code == 200
-    assert client.delete(f"/api/runs/{sample_run_id}").status_code == 200
+    assert client.delete(f"/api/runs/{kiosk_run['id']}").status_code == 200
     assert client.get("/api/runs").json()["runs"] == []
 
-    print("✅ ALL PYTHON E2E, PORTABLE PY MAPPING, CONCURRENCY, EVIDENCE & LOSSLESS EXPORT TESTS PASSED!")
+    print("✅ ALL PYTHON E2E, WIDE-TABLE KIOSK, CROSS-SHEET LOOKUP, OOXML BYTE-LOSSLESS & PORTABLE PY TESTS PASSED!")
 
 
 if __name__ == "__main__":

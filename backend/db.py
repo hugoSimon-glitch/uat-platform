@@ -70,14 +70,17 @@ def init_db() -> None:
                 run_id TEXT NOT NULL REFERENCES test_runs(id) ON DELETE CASCADE,
                 case_key TEXT NOT NULL,
                 module TEXT NOT NULL DEFAULT '',
+                section TEXT NOT NULL DEFAULT '',
                 title TEXT NOT NULL,
                 precondition TEXT NOT NULL DEFAULT '',
                 status TEXT NOT NULL DEFAULT 'Pending',
                 actual_result TEXT NOT NULL DEFAULT '',
                 tester TEXT NOT NULL DEFAULT '',
                 executed_at TEXT NOT NULL DEFAULT '',
+                bug_ref TEXT NOT NULL DEFAULT '',
                 notes TEXT NOT NULL DEFAULT '',
                 initial_evidence_text TEXT NOT NULL DEFAULT '',
+                extra_fields_json TEXT NOT NULL DEFAULT '[]',
                 source_start_row INTEGER NOT NULL,
                 source_end_row INTEGER NOT NULL,
                 sort_order INTEGER NOT NULL,
@@ -117,6 +120,19 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_evidences_case_id ON evidences(case_id, created_at);
             """
         )
+
+        # Safe idempotent schema migrations for existing SQLite databases
+        existing_cols = {
+            r["name"] for r in conn.execute("PRAGMA table_info(test_cases)").fetchall()
+        }
+        for col_name, col_def in (
+            ("section", "TEXT NOT NULL DEFAULT ''"),
+            ("bug_ref", "TEXT NOT NULL DEFAULT ''"),
+            ("extra_fields_json", "TEXT NOT NULL DEFAULT '[]'"),
+        ):
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE test_cases ADD COLUMN {col_name} {col_def};")
+
         conn.commit()
     finally:
         conn.close()

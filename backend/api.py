@@ -24,6 +24,8 @@ from .excel_engine import (
     MAPPING_FIELDS,
     VALID_STATUSES,
     export_lossless_workbook,
+    extract_lookup_keys_for_case,
+    find_cross_sheet_references,
     generate_sample_uat_workbook_bytes,
     inspect_workbook,
     parse_workbook_for_import,
@@ -48,6 +50,7 @@ router = APIRouter(prefix="/api")
 
 class SampleRunRequest(BaseModel):
     name: str | None = None
+    template: str = "kiosk"
 
 
 class ImportPreviewRequest(BaseModel):
@@ -79,6 +82,7 @@ class CasePatchRequest(BaseModel):
     actual_result: str | None = None
     tester: str | None = None
     executed_at: str | None = None
+    bug_ref: str | None = None
     notes: str | None = None
     steps: list[StepPatchItem] | None = None
 
@@ -183,6 +187,7 @@ def _load_full_cases_for_run(conn, run_id: str) -> list[dict[str, Any]]:
         ev_by_case.setdefault(e["case_id"], []).append(e)
 
     for c in cases:
+        c["extra_fields"] = json.loads(c.get("extra_fields_json") or "[]")
         c["steps"] = steps_by_case.get(c["id"], [])
         c["evidences"] = ev_by_case.get(c["id"], [])
     return cases
@@ -193,6 +198,7 @@ def _load_single_case(conn, case_id: str) -> dict[str, Any] | None:
     if not row:
         return None
     tc = dict(row)
+    tc["extra_fields"] = json.loads(tc.get("extra_fields_json") or "[]")
     tc["steps"] = [
         dict(r)
         for r in conn.execute(
@@ -258,24 +264,27 @@ def _insert_run_transaction(
             conn.execute(
                 """
                 INSERT INTO test_cases (
-                    id, run_id, case_key, module, title, precondition, status, actual_result,
-                    tester, executed_at, notes, initial_evidence_text,
+                    id, run_id, case_key, module, section, title, precondition, status, actual_result,
+                    tester, executed_at, bug_ref, notes, initial_evidence_text, extra_fields_json,
                     source_start_row, source_end_row, sort_order, version, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)
                 """,
                 (
                     case_id,
                     run_id,
                     tc["caseKey"],
                     tc.get("module", ""),
+                    tc.get("section", ""),
                     tc["title"],
                     tc.get("precondition", ""),
                     tc.get("status", "Pending"),
                     tc.get("actualResult", ""),
                     tc.get("tester", ""),
                     tc.get("executedAt", ""),
+                    tc.get("bugRef", ""),
                     tc.get("notes", ""),
                     tc.get("initialEvidenceText", ""),
+                    json.dumps(tc.get("extraFields") or [], ensure_ascii=False),
                     int(tc["sourceStartRow"]),
                     int(tc["sourceEndRow"]),
                     idx,
@@ -323,9 +332,14 @@ def meta():
 
 
 @router.get("/sample-excel")
-def download_sample_excel():
-    data = generate_sample_uat_workbook_bytes()
-    filename = "Sample_UAT_MultiRow_Merged.xlsx"
+def download_sample_excel(template: str = Query("kiosk")):
+    tpl = "kiosk" if template == "kiosk" else "multirow"
+    data = generate_sample_uat_workbook_bytes(tpl)
+    filename = (
+        "Sample_UAT_Payment_Kiosk_Reconciliation.xlsx"
+        if tpl == "kiosk"
+        else "Sample_UAT_MultiRow_Merged.xlsx"
+    )
     return Response(
         content=data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -335,8 +349,13 @@ def download_sample_excel():
 
 @router.post("/runs/sample", status_code=201)
 def create_sample_run(payload: SampleRunRequest | None = None):
-    data = generate_sample_uat_workbook_bytes()
-    original_filename = "Sample_UAT_MultiRow_Merged.xlsx"
+    tpl = payload.template if payload and payload.template in {"kiosk", "multirow"} else "kiosk"
+    data = generate_sample_uat_workbook_bytes(tpl)
+    original_filename = (
+        "Sample_UAT_Payment_Kiosk_Reconciliation.xlsx"
+        if tpl == "kiosk"
+        else "Sample_UAT_MultiRow_Merged.xlsx"
+    )
     template_path = save_template_bytes(data, original_filename)
     full_path = resolve_stored_path(template_path)
 
@@ -348,14 +367,24 @@ def create_sample_run(payload: SampleRunRequest | None = None):
         inspected["columnMapping"],
     )
 
-    run_name = (payload.name.strip() if payload and payload.name else "") or "範例批次 — 企業網銀 v2.4 UAT"
+    default_name = (
+        "範例批次 — Payment Kiosk 財務對帳 UAT"
+        if tpl == "kiosk"
+        else "範例批次 — 企業網銀多列合併 UAT"
+    )
+    default_desc = (
+        "脫敏示範：寬表 UAT Scope（含 Policy/Voucher/BUG JIRA No.、分區標題）與跨分頁 GL / LAC0060R02 VLOOKUP 對帳報表。"
+        if tpl == "kiosk"
+        else "內建示範：Summary 公式分頁、縱向合併儲存格多列步驟、未合併延續列與自訂額外欄位。"
+    )
+    run_name = (payload.name.strip() if payload and payload.name else "") or default_name
 
     conn = get_connection()
     try:
         run_id = _insert_run_transaction(
             conn,
             name=run_name,
-            description="內建示範資料：包含 Summary 公式分頁、縱向合併儲存格多列步驟、未合併延續列與自訂額外欄位。",
+            description=default_desc,
             original_filename=original_filename,
             template_path=template_path,
             sheet_name=inspected["selectedSheetName"],
@@ -536,6 +565,29 @@ def get_case(case_id: str):
         conn.close()
 
 
+@router.get("/cases/{case_id}/references")
+def get_case_cross_sheet_references(case_id: str):
+    conn = get_connection()
+    try:
+        tc = _load_single_case(conn, case_id)
+        if not tc:
+            raise HTTPException(status_code=404, detail="找不到指定的測試個案。")
+        run = conn.execute("SELECT * FROM test_runs WHERE id = ?", (tc["run_id"],)).fetchone()
+        if not run:
+            raise HTTPException(status_code=404, detail="找不到所屬的測試批次。")
+        template_full = resolve_stored_path(run["template_path"])
+        if not template_full.exists():
+            raise HTTPException(status_code=404, detail="原始 Excel 母版檔案已遺失，無法查詢跨分頁對帳資料。")
+
+        lookup_keys = extract_lookup_keys_for_case(tc)
+        result = find_cross_sheet_references(template_full, run["sheet_name"], lookup_keys)
+        return result
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    finally:
+        conn.close()
+
+
 @router.patch("/cases/{case_id}")
 def update_case(case_id: str, payload: CasePatchRequest):
     conn = get_connection()
@@ -562,6 +614,7 @@ def update_case(case_id: str, payload: CasePatchRequest):
             )
 
         next_tester = payload.tester.strip() if payload.tester is not None else existing["tester"]
+        next_bug_ref = payload.bug_ref.strip() if payload.bug_ref is not None else existing["bug_ref"]
         next_notes = payload.notes if payload.notes is not None else existing["notes"]
         next_actual = payload.actual_result if payload.actual_result is not None else existing["actual_result"]
         next_exec_at = payload.executed_at.strip() if payload.executed_at is not None else existing["executed_at"]
@@ -579,11 +632,11 @@ def update_case(case_id: str, payload: CasePatchRequest):
             conn.execute(
                 """
                 UPDATE test_cases
-                SET status = ?, actual_result = ?, tester = ?, executed_at = ?, notes = ?,
+                SET status = ?, actual_result = ?, tester = ?, executed_at = ?, bug_ref = ?, notes = ?,
                     version = version + 1, updated_at = ?
                 WHERE id = ?
                 """,
-                (next_status, next_actual, next_tester, next_exec_at, next_notes, ts, case_id),
+                (next_status, next_actual, next_tester, next_exec_at, next_bug_ref, next_notes, ts, case_id),
             )
             if payload.steps is not None:
                 for st in payload.steps:
